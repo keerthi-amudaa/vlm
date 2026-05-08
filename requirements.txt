@@ -1,0 +1,12 @@
+git+https://github.com/huggingface/transformers accelerate
+qwen-vl-utils
+transformers
+torchvision
+ultralytics
+pillow
+numpy
+bitsandbytes
+gptqmodel
+timm
+torch
+opencv-python

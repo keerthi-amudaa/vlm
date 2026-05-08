@@ -1,0 +1,4 @@
+myenv/
+__pycache__/
+yolov8n.pt
+yolov8m.pt/
