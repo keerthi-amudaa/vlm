@@ -10,3 +10,5 @@ gptqmodel
 timm
 torch
 opencv-python
+uvicorn
+requests

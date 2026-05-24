@@ -29,6 +29,9 @@ from PIL import Image
 from transformers import BitsAndBytesConfig, pipeline
 from ultralytics import YOLO
 
+from alerts.dispatcher import AlertDispatcher
+from db.schema import DB
+
 
 # ── Device setup ──────────────────────────────────────────────────────────────
 
@@ -68,6 +71,8 @@ Describe EXACTLY what you observe:
 
 For VIOLENCE:
 - "Person A pushing Person B against wall"
+- "Person A shoves Person B causing loss of balance"
+- "Person pushes another person to the ground"
 - "Two individuals in physical altercation, one has other in headlock"
 - "Person striking another with fist"
 
@@ -106,6 +111,11 @@ For the RISK SCORE:
   * Explosions, fire, or significant property destruction
   * Someone falling after apparent attack or blast
 - If flags are ambiguous or only appear in 1-2 frames, keep anomaly_score at 0 or 1
+
+Important sensitivity rule:
+- A clear intentional shove/push-down that causes a person to stumble or fall should be treated as violence.
+- If this is clearly visible even in a short moment, anomaly_score should be at least 2.
+- Do NOT treat ordinary walking, accidental bumping, or non-forceful contact as violence.
 
 CRIME TYPE GUIDANCE:
 - Shooting: weapon visible and being fired, or people fleeing/falling from gunfire
@@ -165,6 +175,10 @@ SCORING GUIDANCE based on metrics:
 - flag_consistency < 30%: likely noise/false positive → anomaly_score 0-1
 - flag_consistency 30-60% with close proximity: warrants review → anomaly_score 1-2  
 - flag_consistency > 60% with sustained close interaction: likely real → anomaly_score 2-3
+
+Exception for minor-but-clear violence:
+- If there is explicit evidence of an intentional shove/push-down with visible loss of balance or fall,
+  anomaly_score should be >= 2 even if it appears in only a short segment.
 
 Respond with this exact JSON schema:
 {{
@@ -617,12 +631,38 @@ def compute_intelligence_metrics(
         "fireball", "bomb", "bombing", "debris", "smoke", "fire", "burning",
         "flames", "blown", "destroyed", "collapsed", "shockwave",
     ]
+
+    # Strong evidence terms are used only to avoid over-aggressive score capping.
+    STRONG_EVIDENCE_KEYWORDS = [
+        "punch", "punching", "kick", "kicking", "striking", "beating", "headlock",
+        "push down", "pushed down", "shove", "shoved", "knocked down", "forced to the ground",
+        "gun", "firearm", "gunshot", "gunfire", "muzzle flash", "firing",
+        "explosion", "blast", "fireball", "detonation", "bomb",
+        "person struck", "victim", "restrained", "blood", "stumble", "stumbling", "fell after push",
+    ]
+    CRITICAL_SINGLE_FRAME_KEYWORDS = [
+        "muzzle flash", "gunshot", "gunfire", "explosion", "fireball", "detonation",
+    ]
     
     def has_concern(text: str) -> bool:
         if not text:
             return False
         text_lower = text.lower()
         return any(kw in text_lower for kw in CONCERN_KEYWORDS)
+
+    def has_keywords(text: str, keywords: list[str]) -> bool:
+        if not text:
+            return False
+        text_lower = text.lower()
+        return any(kw in text_lower for kw in keywords)
+
+    def frame_text(d: dict) -> str:
+        return " ".join([
+            str(d.get("scene_state", "")),
+            str(d.get("environment", "")),
+            " ".join(str(x) for x in d.get("interactions", [])),
+            " ".join(str(x) for x in d.get("flags", [])),
+        ])
     
     def frame_has_concern(d: dict) -> bool:
         # Check flags
@@ -643,6 +683,12 @@ def compute_intelligence_metrics(
     
     # Count frames with concerning content (from any field)
     flagged_count = sum(1 for d in descriptions if frame_has_concern(d))
+    strong_evidence_frames = sum(
+        1 for d in descriptions if has_keywords(frame_text(d), STRONG_EVIDENCE_KEYWORDS)
+    )
+    critical_event_frames = sum(
+        1 for d in descriptions if has_keywords(frame_text(d), CRITICAL_SINGLE_FRAME_KEYWORDS)
+    )
     n_frames = len(descriptions)
     
     # Flag consistency: what fraction of frames have concerning content?
@@ -659,6 +705,8 @@ def compute_intelligence_metrics(
         "flag_consistency": flag_consistency,
         "min_proximity": min_proximity,
         "multi_person_frames": multi_person_frames,
+        "strong_evidence_frames": strong_evidence_frames,
+        "critical_event_frames": critical_event_frames,
     }
 
 
@@ -763,14 +811,26 @@ def reason_over_video(
     )
     
     # Post-processing: apply hard rules based on intelligence metrics
+    strong_evidence_override = (
+        intel["strong_evidence_frames"] >= 2 or intel["critical_event_frames"] >= 1
+    )
+
     # If flag consistency is very low, cap anomaly score
-    if intel["flag_consistency"] < 0.2 and result.get("anomaly_score", 0) >= 2:
+    if (
+        intel["flag_consistency"] < 0.2
+        and result.get("anomaly_score", 0) >= 2
+        and not strong_evidence_override
+    ):
         result["anomaly_score"] = 1
         result["justification"] = f"Score capped: only {intel['flag_consistency']:.0%} frames had flags. " + result.get("justification", "")
     
     # If no multi-person frames but crime type requires people, downgrade
     interpersonal_crimes = {"Abuse", "Assault", "Fighting", "Robbery", "Arrest"}
-    if intel["multi_person_frames"] == 0 and result.get("crime_type") in interpersonal_crimes:
+    if (
+        intel["multi_person_frames"] == 0
+        and result.get("crime_type") in interpersonal_crimes
+        and not strong_evidence_override
+    ):
         if result.get("anomaly_score", 0) >= 2:
             result["anomaly_score"] = 1
             result["justification"] = "Score capped: no multi-person frames detected. " + result.get("justification", "")
@@ -789,13 +849,52 @@ def _parse_json(text: str, fallback: dict) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group())
-            except json.JSONDecodeError:
-                pass
-    return fallback
+        pass
+
+    # Try to parse the first balanced JSON object if extra text surrounds it.
+    start = text.find("{")
+    if start != -1:
+        depth = 0
+        for i, ch in enumerate(text[start:], start=start):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start:i + 1]
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        break
+
+    # Recover critical fields from malformed/truncated JSON so scoring still works.
+    recovered = dict(fallback)
+
+    score_match = re.search(r'"anomaly_score"\s*:\s*(\d+)', text)
+    if score_match:
+        recovered["anomaly_score"] = int(score_match.group(1))
+
+    crime_match = re.search(r'"crime_type"\s*:\s*"([^"]+)"', text)
+    if crime_match:
+        recovered["crime_type"] = crime_match.group(1)
+
+    confidence_match = re.search(r'"confidence"\s*:\s*"([^"]+)"', text)
+    if confidence_match:
+        recovered["confidence"] = confidence_match.group(1)
+
+    alert_match = re.search(r'"alert_recommended"\s*:\s*(true|false)', text, re.IGNORECASE)
+    if alert_match:
+        recovered["alert_recommended"] = alert_match.group(1).lower() == "true"
+
+    summary_match = re.search(r'"video_summary"\s*:\s*"(.*?)"\s*,\s*"behavioral_trajectory"', text, re.DOTALL)
+    if summary_match:
+        recovered["video_summary"] = summary_match.group(1).replace('\\n', ' ').strip()
+
+    justification_match = re.search(r'"justification"\s*:\s*"(.*?)"\s*,\s*"crime_type"', text, re.DOTALL)
+    if justification_match:
+        recovered["justification"] = justification_match.group(1).replace('\\n', ' ').strip()
+
+    return recovered
 
 
 def build_assessment(burst: MotionBurst, descriptions: list[dict], reasoning: dict) -> AssessmentResult:
@@ -1039,32 +1138,84 @@ def main():
     final_reasoning = reason_over_video(descriptions, bursts, sampled_frames, vlm, args.max_new_tokens)
     print_video_summary(final_reasoning, bursts, intel_metrics)
 
+    export = {
+        "video_path": video_path,
+        "n_motion_bursts": len(bursts),
+        "sampled_frame_count": len(descriptions),
+        "intelligence_metrics": {
+            "flagged_frame_count": intel_metrics["flagged_frame_count"],
+            "flag_consistency": round(intel_metrics["flag_consistency"], 3),
+            "min_proximity_px": round(intel_metrics["min_proximity"], 1),
+            "multi_person_frames": intel_metrics["multi_person_frames"],
+        },
+        "summary": {
+            "video_summary": final_reasoning.get("video_summary", ""),
+            "anomaly_score": int(final_reasoning.get("anomaly_score", 0)),
+            "crime_type": final_reasoning.get("crime_type", "None"),
+            "confidence": final_reasoning.get("confidence", "Low"),
+            "justification": final_reasoning.get("justification", ""),
+            "behavioral_trajectory": final_reasoning.get("behavioral_trajectory", ""),
+            "temporal_indicators": final_reasoning.get("temporal_indicators", []),
+            "important_events": final_reasoning.get("important_events", []),
+            "confidence_note": final_reasoning.get("confidence_note", ""),
+            "alert_recommended": bool(final_reasoning.get("alert_recommended", False)),
+        },
+        "key_frame_descriptions": descriptions,
+    }
+
+    # Persist alert and dispatch notifications (Telegram/Email/SMS) if configured.
+    anomaly_score = int(final_reasoning.get("anomaly_score", 0))
+    best_frame = max(sampled_frames, key=lambda f: f.motion).image if sampled_frames else None
+    frame_paths: list[str] = []
+
+    db = DB()
+    alert_id = db.insert_alert(
+        video_path=video_path,
+        burst_start=bursts[0].frames[0].timestamp,
+        burst_end=bursts[-1].frames[-1].timestamp,
+        anomaly_score=anomaly_score,
+        crime_type=final_reasoning.get("crime_type", "None"),
+        confidence=final_reasoning.get("confidence", "Low"),
+        justification=final_reasoning.get("justification", ""),
+        video_summary=final_reasoning.get("video_summary", ""),
+        frame_paths=frame_paths,
+        full_payload=export,
+    )
+
+    dispatcher = AlertDispatcher.from_env()
+    dispatcher.min_score_telegram = args.alert_threshold
+    dispatcher.min_score_email = args.alert_threshold
+    dispatch_result = dispatcher.dispatch(
+        alert_id=alert_id,
+        best_frame=best_frame,
+        video_path=video_path,
+        burst_start=bursts[0].frames[0].timestamp,
+        burst_end=bursts[-1].frames[-1].timestamp,
+        anomaly_score=anomaly_score,
+        crime_type=final_reasoning.get("crime_type", "None"),
+        confidence=final_reasoning.get("confidence", "Low"),
+        justification=final_reasoning.get("justification", ""),
+        video_summary=final_reasoning.get("video_summary", ""),
+        important_events=final_reasoning.get("important_events", []),
+        full_payload=export,
+        n_bursts=len(bursts),
+    )
+
+    if dispatch_result.get("telegram_msg_id") and dispatch_result.get("telegram_chat_id"):
+        db.update_alert_telegram(
+            alert_id,
+            dispatch_result["telegram_msg_id"],
+            dispatch_result["telegram_chat_id"],
+        )
+
+    channels = dispatch_result.get("channels_sent", [])
+    if channels:
+        print(f"[alerts] Alert {alert_id} sent via: {', '.join(channels)}")
+    else:
+        print(f"[alerts] Alert {alert_id} stored. No channels were configured or threshold not met.")
+
     # ── Optional JSON export ──
     if args.output_json:
-        export = {
-            "video_path": video_path,
-            "n_motion_bursts": len(bursts),
-            "sampled_frame_count": len(descriptions),
-            "intelligence_metrics": {
-                "flagged_frame_count": intel_metrics["flagged_frame_count"],
-                "flag_consistency": round(intel_metrics["flag_consistency"], 3),
-                "min_proximity_px": round(intel_metrics["min_proximity"], 1),
-                "multi_person_frames": intel_metrics["multi_person_frames"],
-            },
-            "summary": {
-                "video_summary": final_reasoning.get("video_summary", ""),
-                "anomaly_score": int(final_reasoning.get("anomaly_score", 0)),
-                "crime_type": final_reasoning.get("crime_type", "None"),
-                "confidence": final_reasoning.get("confidence", "Low"),
-                "justification": final_reasoning.get("justification", ""),
-                "behavioral_trajectory": final_reasoning.get("behavioral_trajectory", ""),
-                "temporal_indicators": final_reasoning.get("temporal_indicators", []),
-                "important_events": final_reasoning.get("important_events", []),
-                "confidence_note": final_reasoning.get("confidence_note", ""),
-                "alert_recommended": bool(final_reasoning.get("alert_recommended", False)),
-            },
-            "key_frame_descriptions": descriptions,
-        }
         with open(args.output_json, "w") as f:
             json.dump(export, f, indent=2)
         print(f"Results saved to {args.output_json}")
