@@ -1046,7 +1046,7 @@ Indexes:
 
 ---
 
-## Simple Explanation Summary
+## Explanation Summary
 
 ### What This System Does:
 
